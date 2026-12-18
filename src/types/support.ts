@@ -37,6 +37,9 @@ export const supportSchema = z
         seconds: z.number().int().min(1).max(86400).default(300),
       })
       .default({}),
+    // 开启后，无论客服在线、离线还是正在等待人工，都先尝试关键词/选项规则；
+    // 命中就直接回复，没命中才按在线等待、离线动作等原有流程处理。默认关闭以保持原有行为
+    keywordFirst: z.boolean().default(false),
     abuse: z
       .object({
         enabled: z.boolean().default(false),
