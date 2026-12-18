@@ -155,8 +155,32 @@ export default {
     }
 
     let content: string | undefined;
+    let deliveryUnknown = false;
     try {
-      if (action === "wait") {
+      // 「关键词始终优先」：能用关键词解决的就直接解决，不必等人工，也不受在线/离线影响。
+      // rules 动作本身就会先匹配关键词，不重复做；人工已经回复过的消息也不再自动回
+      const keywordFirst = !alreadyAnswered && project.support.enabled && project.support.keywordFirst
+        && isText && action !== "rules" && (job.data.option_trigger || project.enableKeyword);
+      if (keywordFirst) {
+        try {
+          content = await replyByKeyword(session, job.data, project, canReply);
+        } catch (error) {
+          logger.error("关键词回复失败", {
+            session: cleanSessionId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+          // 确定没发出去（发送前就出错，或 Crisp 明确以 4xx 拒绝）：当作没命中，继续走下面的流程。
+          // 请求已经发给 Crisp 但没有明确应答（超时、断线、5xx）：客户可能已经收到了，
+          // 这时不能再自动回一遍，只记下这条咨询并提醒客服确认
+          deliveryUnknown = isAmbiguousSendError(error);
+        }
+      }
+      if (deliveryUnknown) {
+        recordCustomerMessage(session, job.data);
+        await notifyFailure(session, "⚠️ 关键词自动回复可能没有送达客户，请在 Crisp 里确认后人工处理。");
+      } else if (content) {
+        // 已由关键词回复：不再等待人工，也不启动超时接管
+      } else if (action === "wait") {
         recordCustomerMessage(session, job.data);
         await db.updateSession(cleanSessionId, { thread: session.thread });
         await armTimeout(project, session, job.data, receivedAt);
@@ -311,6 +335,27 @@ async function handleTextMessage(
   return content;
 }
 
+/** Crisp 的请求发出去了，但没拿到明确结果：有应答且是 4xx 才算确定被拒绝 */
+const isAmbiguousSendError = (error: unknown) => {
+  if (!axios.isAxiosError(error)) return false;
+  const status = error.response?.status;
+  return !(typeof status === "number" && status >= 400 && status < 500);
+};
+
+/** 命中关键词（或客户点了选项）就回复并记入历史，返回回复内容；没命中返回 undefined，不做任何事 */
+async function replyByKeyword(
+  session: Session, body: any, project: any, canReply: () => Promise<boolean>,
+) {
+  const matched = body.option_trigger || getKeyword(body.content, project.keyword);
+  if (!matched) return;
+  const options = await db.getOption(project.id);
+  const text = await handleKeywordReply(matched, session, body, project, options, canReply);
+  if (!text) return;
+  recordCustomerMessage(session, body);
+  session.thread.push({ role: "assistant", content: text });
+  return text;
+}
+
 async function handleKeywordReply(
   replyOption: any,
   session: Session,
@@ -348,7 +393,9 @@ async function handleKeywordReply(
     }
   }
 
-  if (replyOption.type === "closeAI" && session.enable_reply) {
+  // 「转人工」规则。旧流程里只在 AI 开着时才有意义；接待策略下会话的 enable_reply 一直是 false，
+  // 但客户明确要求人工时同样要停掉自动接管，否则这条消息会继续落到 AI 或超时接管上
+  if (replyOption.type === "closeAI" && (session.enable_reply || project.support?.enabled)) {
     const msg = "已关闭智能回复，请等待人工客服接入...";
     await markHumanActivity(body.website_id, session.session_id);
     session.enable_reply = false;
@@ -419,6 +466,23 @@ async function handleAIReply(session: Session, body: any, project: any, canReply
   return reply.content;
 }
 
+/**
+ * 发给模型的最后一条是不是就是这条待回复的咨询。
+ * 只看角色不够：它后面可能还有一条没得到回复的客户消息（比如关键词回复发送结果不明的那条），
+ * 所以要比对内容本身（文字按历史限长后的样子比，图片比地址）
+ */
+function endsWithInquiry(messages: ChatCompletionMessageParam[], body: any): boolean {
+  const last: any = messages[messages.length - 1];
+  if (last?.role !== "user") return false;
+  if (typeof body?.content === "string") {
+    const [expected] = trimThread([{ role: "user", content: body.content }]);
+    return last.content === expected?.content;
+  }
+  const url = body?.content?.url;
+  return !!url && Array.isArray(last.content)
+    && last.content.some((part: any) => part?.type === "image_url" && part.image_url?.url === url);
+}
+
 async function buildMessages(
   session: Session,
   body: any,
@@ -458,6 +522,13 @@ async function buildMessages(
   // 只带最近的一段历史，见 utils/thread
   trimThread(session?.thread).forEach((msg: any) => messages.push(msg));
 
+  // 超时接管（record=false）时，待回复的那条消息本应是历史里的最后一条。
+  // 但它之后可能已经有别的消息被关键词答掉了（或它已被历史限长裁掉），
+  // 这时把它补在最后发给模型，否则模型不知道该回答哪一条。只影响这次请求，不改存储的历史
+  if (!record && body?.content && typeof body.content === "string" && !endsWithInquiry(messages, body)) {
+    messages.push({ role: "user", content: body.content });
+  }
+
   if (record && body.content && typeof body.content === "string") {
     const msg: ChatCompletionMessageParam = {
       role: "user",
@@ -486,6 +557,8 @@ async function handleImageMessage(
     content: [{ type: "image_url", image_url: { url: body.content.url } }],
   };
   if (record) { messages.push(image); session.thread.push(image); }
+  // 同上：超时接管时如果这张图不再是历史的最后一条，补在最后
+  else if (!endsWithInquiry(messages, body)) messages.push(image);
   if (!(await allowAICall(body.website_id, session.session_id))) {
     logger.warn("会话 AI 调用过于频繁，本条不自动回复", { session: session.session_id });
     return;

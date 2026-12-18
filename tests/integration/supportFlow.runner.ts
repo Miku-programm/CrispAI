@@ -16,6 +16,8 @@ let crispMessages: string[] = [];
 let telegramCalls: string[] = [];
 let queued: Array<{ queue: string; name: string; data: any; options: any }> = [];
 let passes: string[] = [];
+let lastCompletion: any[] = [];
+let crispFailure: any;
 
 function reset(config: any = { enabled: true, online: true }) {
   project = {
@@ -32,6 +34,8 @@ function reset(config: any = { enabled: true, online: true }) {
   blocked = false;
   redisCount = 0;
   aiCalls = 0;
+  lastCompletion = [];
+  crispFailure = undefined;
   onCompletion = undefined;
   onTelegram = undefined;
   crispMessages = [];
@@ -84,8 +88,9 @@ mock.module(source("services/db.service.ts"), () => ({
 mock.module(source("services/openai.service.ts"), () => ({
   CHAT_MODEL: "test-model",
   createEmbedding: async () => [],
-  default: { chat: { completions: { create: async () => {
+  default: { chat: { completions: { create: async (request: any) => {
     aiCalls++;
+    lastCompletion = copy(request.messages);
     await onCompletion?.();
     return { choices: [{ message: { role: "assistant", content: "AI answer" } }] };
   } } } },
@@ -96,6 +101,7 @@ mock.module(source("services/crisp.service.ts"), () => ({
   listPages: async () => [],
   composeMessage: async () => true,
   sendMessage: async (_site: string, _session: string, text: string) => {
+    if (crispFailure) throw crispFailure;
     crispMessages.push(text);
     return true;
   },
@@ -171,6 +177,136 @@ await scenario("online staff receive the customer message while AI waits", async
   assert.equal(queued[0]?.queue, "supportTimeout.task");
   assert.equal(new Date(session.deadline_at!).getTime(), receivedAt + 90_000);
   assert.deepEqual(session.thread, [{ role: "user", content: "Hello" }]);
+});
+
+await scenario("keyword-first answers a matching message while staff are online, without arming a timeout", async () => {
+  reset({ enabled: true, online: true, keywordFirst: true, timeout: { enabled: true, seconds: 90, action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款|refund", type: "text", text: "退款请看 https://example.test/refund" }] });
+  await message(textBody("我要退款"));
+  assert.deepEqual(crispMessages, ["退款请看 https://example.test/refund"]);
+  assert.equal(aiCalls, 0);
+  assert.equal(queued.length, 0);
+  assert.equal(session.pending_token ?? null, null);
+  assert.deepEqual(session.thread, [
+    { role: "user", content: "我要退款" },
+    { role: "assistant", content: "退款请看 https://example.test/refund" },
+  ]);
+});
+
+await scenario("keyword-first leaves unmatched messages to the normal online wait", async () => {
+  reset({ enabled: true, online: true, keywordFirst: true, timeout: { enabled: true, seconds: 90, action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "x" }] });
+  await message(textBody("Hello"));
+  assert.equal(crispMessages.length, 0);
+  assert.equal(queued[0]?.queue, "supportTimeout.task");
+  assert.deepEqual(session.thread, [{ role: "user", content: "Hello" }]);
+});
+
+await scenario("keyword-first applies offline too, and falls back to the offline notice when nothing matches", async () => {
+  reset({ enabled: true, online: false, keywordFirst: true, offline: { action: "message", message: "Offline, email us" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "退款流程" }] });
+  await message(textBody("退款"));
+  assert.deepEqual(crispMessages, ["退款流程"]);
+  await message(textBody("别的问题"));
+  assert.deepEqual(crispMessages, ["退款流程", "Offline, email us"]);
+});
+
+await scenario("without keyword-first an online matching message still waits for staff", async () => {
+  reset({ enabled: true, online: true, timeout: { enabled: true, seconds: 90, action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "退款流程" }] });
+  await message(textBody("退款"));
+  assert.equal(crispMessages.length, 0);
+  assert.equal(queued.length, 1);
+});
+
+await scenario("a handoff keyword is honoured under the support policy and never falls through to AI", async () => {
+  for (const config of [
+    { enabled: true, online: false, keywordFirst: true, offline: { action: "ai" } },
+    { enabled: true, online: false, offline: { action: "rules" } },
+  ]) {
+    reset(config);
+    Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "人工", type: "closeAI" }] });
+    session.enable_reply = false; // what real support-policy sessions start with
+    const before = session.control_version;
+    await message(textBody("转人工"));
+    assert.deepEqual(crispMessages, ["已关闭智能回复，请等待人工客服接入..."]);
+    assert.equal(aiCalls, 0);
+    assert.equal(queued.length, 0);
+    assert.ok((session.control_version ?? 0) > (before ?? 0), "automation for the round is invalidated");
+  }
+});
+
+await scenario("a timeout after a keyword-answered follow-up still asks the model about the waiting message", async () => {
+  reset({ enabled: true, online: true, keywordFirst: true, timeout: { enabled: true, seconds: 1, action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "退款流程" }] });
+  await message(textBody("我的订单 123 一直没到"));
+  const token = session.pending_token;
+  assert.ok(token);
+  await message(textBody("退款"));
+  assert.equal(session.pending_token, token, "the first inquiry keeps its deadline");
+  assert.equal((session.pending_message as any).content, "我的订单 123 一直没到");
+  session.deadline_at = new Date(Date.now() - 1000);
+  const stored = copy(session.thread);
+  await timeout();
+  assert.equal(aiCalls, 1);
+  const tail = lastCompletion[lastCompletion.length - 1];
+  assert.deepEqual(tail, { role: "user", content: "我的订单 123 一直没到" });
+  // stored history gains only the answer; the re-asked question is not duplicated
+  assert.deepEqual(session.thread, [...stored, { role: "assistant", content: "AI answer" }]);
+});
+
+await scenario("a timeout with nothing answered in between sends the history unchanged", async () => {
+  pending();
+  await timeout();
+  assert.deepEqual(lastCompletion.filter((m: any) => m.role === "user" && m.content === "Hello").length, 1);
+});
+
+await scenario("an unconfirmed keyword send is not followed by another automatic reply", async () => {
+  reset({ enabled: true, online: false, keywordFirst: true, offline: { action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "退款流程" }] });
+  crispFailure = Object.assign(new Error("timeout of 15000ms exceeded"), { isAxiosError: true });
+  await message(textBody("退款"));
+  assert.equal(aiCalls, 0);
+  assert.equal(crispMessages.length, 0);
+  assert.equal(queued.length, 0);
+  assert.ok(telegramCalls.filter((c) => c === "sendMessage").length >= 2, "staff are told delivery is uncertain");
+  assert.deepEqual(session.thread, [{ role: "user", content: "退款" }]);
+});
+
+await scenario("a timeout after an unconfirmed keyword send still targets the waiting message", async () => {
+  reset({ enabled: true, online: true, keywordFirst: true, timeout: { enabled: true, seconds: 1, action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "退款流程" }] });
+  await message(textBody("我的订单 123 一直没到"));
+  const token = session.pending_token;
+  crispFailure = Object.assign(new Error("timeout of 15000ms exceeded"), { isAxiosError: true });
+  await message(textBody("退款"));
+  crispFailure = undefined;
+  assert.equal(session.pending_token, token);
+  assert.deepEqual(session.thread.map((m: any) => m.role), ["user", "user"]);
+  session.deadline_at = new Date(Date.now() - 1000);
+  await timeout();
+  assert.equal(aiCalls, 1);
+  assert.deepEqual(lastCompletion[lastCompletion.length - 1], { role: "user", content: "我的订单 123 一直没到" });
+});
+
+await scenario("a waiting image is re-sent as the target when a later message follows it", async () => {
+  pending("ai", imageBody() as any);
+  session.thread = [
+    { role: "user", content: [{ type: "image_url", image_url: { url: "https://example.test/customer.png" } }] },
+    { role: "user", content: "退款" },
+  ];
+  await timeout();
+  const tail = lastCompletion[lastCompletion.length - 1];
+  assert.equal(tail.content?.[0]?.image_url?.url, "https://example.test/customer.png");
+});
+
+await scenario("a keyword send that Crisp rejects falls through to the normal flow", async () => {
+  reset({ enabled: true, online: true, keywordFirst: true, timeout: { enabled: true, seconds: 90, action: "ai" } });
+  Object.assign(project, { enableKeyword: true, keyword: [{ keyword: "退款", type: "text", text: "退款流程" }] });
+  crispFailure = Object.assign(new Error("bad request"), { isAxiosError: true, response: { status: 400 } });
+  await message(textBody("退款"));
+  assert.equal(queued[0]?.queue, "supportTimeout.task");
+  assert.deepEqual(session.thread, [{ role: "user", content: "退款" }]);
 });
 
 await scenario("a follow-up retains the first deadline and updates pending message", async () => {

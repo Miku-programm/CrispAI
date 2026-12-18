@@ -292,6 +292,8 @@
     // ---- 在线状态
     var enabled = switchRow("是否启用客服接待策略", "启用后在线时由人工优先接待。关闭则保持项目原有的关键词和 AI 回复流程");
     f.enabled = enabled.control;
+    var keywordFirst = switchRow("关键词始终优先", "无论客服在线还是离线，先用「自动回复」里的关键词和选项规则回复；没命中的消息才等人工或执行离线动作");
+    f.keywordFirst = keywordFirst.control;
 
     f.mode = select([["manual", "手动切换"], ["schedule", "按营业时间自动切换"]], { "aria-label": "切换方式" });
     f.online = select([["true", "在线 · 人工优先"], ["false", "离线 · 执行离线动作"]], { "aria-label": "当前状态" });
@@ -357,7 +359,7 @@
         h("div", "crispai-inline " + CLS.controlWidth, null, [f.timeoutValue.root, f.timeoutUnit.root]),
       ]),
       h("div", CLS.groupLineNext, null, [
-        labelBlock("超时后的动作", "接管后客服仍可随时人工回复继续接待"),
+        labelBlock("超时后的动作", "想在客户久等后给出引导，选「发送工单 / 邮箱引导」并填写内容。接管后客服仍可随时人工回复"),
         f.timeoutAction.root,
       ]),
       timeoutMessageLine,
@@ -403,6 +405,7 @@
     var body = h("div", CLS.cardBody, null, [
       statusRow,
       enabled.root,
+      keywordFirst.root,
       availability,
       h("p", "crispai-section", { text: "离线时" }),
       offline,
@@ -431,6 +434,7 @@
         chip(data.support.availabilityMode === "schedule" ? "按营业时间" : "手动切换"),
         chip("AI " + (data.enableAI ? "已开启" : "未开启")),
         chip("关键词" + (data.enableKeyword ? "已开启" : "未开启")),
+        chip("超时接管" + (data.support.timeout.enabled && data.support.timeout.action !== "none" ? "已开启" : "未开启")),
       );
     }
     function updateVisibility() {
@@ -448,6 +452,7 @@
       loaded = data;
       var config = data.support;
       f.enabled.set(config.enabled);
+      f.keywordFirst.set(config.keywordFirst);
       f.mode.input.value = config.availabilityMode;
       f.online.input.value = String(config.online);
       f.start.input.value = config.schedule.start;
@@ -473,6 +478,7 @@
     function read() {
       return {
         enabled: f.enabled.input.checked,
+        keywordFirst: f.keywordFirst.input.checked,
         online: f.online.input.value === "true",
         availabilityMode: f.mode.input.value,
         schedule: {
